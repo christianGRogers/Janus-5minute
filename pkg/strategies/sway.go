@@ -104,7 +104,13 @@ type SwayStrategy struct {
 	proxyAddress   string
 	lastLossCount  int
 	retraining     bool
-	retrainingMu   sync.Mutex
+	retrainingMu   sync.Mutex // also guards tradeHaltUntil
+
+	// Post-loss trading halt: when a new realised loss is detected, new BUYs
+	// are paused until tradeHaltUntil (exits are still allowed). lossCooldown
+	// is the halt duration; 0 disables the feature.
+	lossCooldown   time.Duration
+	tradeHaltUntil time.Time
 
 	// Session-wide prediction stats for dashboard display.
 	sessionPredCount int
@@ -131,6 +137,8 @@ type SwayStrategy struct {
 //	SWAY_MIN_PRICE      – min entry (ask) price; skip cheaper contrarian bets (default 0.50)
 //	SWAY_MIN_EDGE       – required model-vs-market divergence for +EV (default 0.05)
 //	SWAY_MAX_REMAINING  – only trade at/under this seconds-remaining (default 60)
+//	SWAY_LOSS_COOLDOWN_SEC – pause new BUYs this many seconds after a realised
+//	                      loss (default 900; 0 disables)
 // envFloat returns the float value of env var `key`, or `def` if unset/invalid.
 func envFloat(key string, def float64) float64 {
 	if v := os.Getenv(key); v != "" {
@@ -217,9 +225,13 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 	minEntryPrice := envFloat("SWAY_MIN_PRICE", 0.50)
 	minEdge := envFloat("SWAY_MIN_EDGE", 0.05)
 	maxRemaining := envInt("SWAY_MAX_REMAINING", 60)
+	// Post-loss trading halt: pause new BUYs for this many seconds after a
+	// realised loss is detected. Default 900s (~3 market windows). Set 0 to
+	// disable.
+	lossCooldown := time.Duration(envInt("SWAY_LOSS_COOLDOWN_SEC", 900)) * time.Second
 
-	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | stopLoss=$%.2f/share",
-		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, stopLossOffset)
+	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | lossCooldown=%s | stopLoss=$%.2f/share",
+		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, lossCooldown, stopLossOffset)
 
 	s := &SwayStrategy{
 		BaseStrategy:       NewBaseStrategy(engine),
@@ -237,6 +249,7 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		maxEntryPrice:      maxEntryPrice,
 		minEntryPrice:      minEntryPrice,
 		minEdge:            minEdge,
+		lossCooldown:       lossCooldown,
 		maxRemaining:       maxRemaining,
 		pythonBin:          pythonBin,
 		modelScriptPath:    scriptPath,
@@ -444,9 +457,16 @@ func (ss *SwayStrategy) checkExits(markets map[string]*polymarket.MarketBook, no
 func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, now time.Time) *TradeSignal {
 	ss.retrainingMu.Lock()
 	isRetraining := ss.retraining
+	haltUntil := ss.tradeHaltUntil
 	ss.retrainingMu.Unlock()
 	if isRetraining {
 		log.Printf("[Sway] Retraining in progress — BUY paused")
+		return &TradeSignal{ShouldTrade: false}
+	}
+	// Post-loss trading halt: skip new BUYs until the cooldown expires. Exits
+	// (checkExits) already ran in EvaluateV2, so open positions can still close.
+	if now.Before(haltUntil) {
+		log.Printf("[Sway] Post-loss cooldown active — BUY paused (%.0fs left)", time.Until(haltUntil).Seconds())
 		return &TradeSignal{ShouldTrade: false}
 	}
 
@@ -805,6 +825,30 @@ func (ss *SwayStrategy) Reset() {
 	ss.OnMarketWindowChange()
 }
 
+// startLossCooldown pauses new BUYs for lossCooldown after a realised loss,
+// so the bot stops opening positions immediately following a loss. Open
+// positions can still be exited (checkExits is not gated). No-op if disabled.
+func (ss *SwayStrategy) startLossCooldown() {
+	if ss.lossCooldown <= 0 {
+		return
+	}
+	until := time.Now().Add(ss.lossCooldown)
+	ss.retrainingMu.Lock()
+	// Extend, never shorten, an existing halt.
+	if until.After(ss.tradeHaltUntil) {
+		ss.tradeHaltUntil = until
+	} else {
+		until = ss.tradeHaltUntil
+	}
+	ss.retrainingMu.Unlock()
+
+	log.Printf("[Sway] Post-loss trading halt — new BUYs paused for %s (until %s)",
+		ss.lossCooldown, until.Format("15:04:05"))
+	if ss.dashboard != nil {
+		ss.dashboard.SetTradeHalt(until)
+	}
+}
+
 // ── Retraining ───────────────────────────────────────────────────────────────
 
 // triggerRetrain launches retrain.py in a background goroutine.
@@ -877,6 +921,7 @@ func (ss *SwayStrategy) checkAndRetrain() {
 	if count > ss.lastLossCount {
 		log.Printf("[Sway] New loss detected (%d → %d losses) — triggering retrain", ss.lastLossCount, count)
 		ss.lastLossCount = count
+		ss.startLossCooldown()
 		ss.triggerRetrain()
 	} else {
 		ss.lastLossCount = count
