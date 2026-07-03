@@ -53,6 +53,18 @@ type MarketPerformanceLog struct {
 	CumulativeProfit float64 `json:"cumulative_profit_usdc"`
 }
 
+// OrderFailureLog records a single failed order placement attempt.
+type OrderFailureLog struct {
+	Timestamp     time.Time `json:"timestamp"`
+	TimestampUnix int64     `json:"timestamp_unix"`
+	MarketID      string    `json:"market_id"`
+	Side          string    `json:"side"`
+	Outcome       string    `json:"outcome"`
+	Price         float64   `json:"price"`
+	Size          float64   `json:"size"`
+	Error         string    `json:"error"`
+}
+
 // MarketLogger handles logging market performance to files
 type MarketLogger struct {
 	mu            sync.Mutex
@@ -60,6 +72,7 @@ type MarketLogger struct {
 	jsonFile      *os.File
 	csvFile       *os.File
 	csvWriter     *csv.Writer
+	failFile      *os.File // order_failures.jsonl, opened lazily on first failure
 	sessionID     string
 }
 
@@ -190,6 +203,46 @@ func (ml *MarketLogger) LogMarketClosure(
 	return nil
 }
 
+// LogOrderFailure appends a failed order placement attempt to
+// order_failures.jsonl in the session directory. The file is only created on
+// the first failure, so its absence means every order in the session succeeded.
+func (ml *MarketLogger) LogOrderFailure(marketID, side, outcome string, price, size float64, orderErr error) error {
+	ml.mu.Lock()
+	defer ml.mu.Unlock()
+
+	if ml.failFile == nil {
+		path := filepath.Join(ml.logDir, "order_failures.jsonl")
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			return fmt.Errorf("failed to open order-failure log: %w", err)
+		}
+		ml.failFile = f
+	}
+
+	now := time.Now()
+	entry := OrderFailureLog{
+		Timestamp:     now,
+		TimestampUnix: now.Unix(),
+		MarketID:      marketID,
+		Side:          side,
+		Outcome:       outcome,
+		Price:         price,
+		Size:          size,
+		Error:         orderErr.Error(),
+	}
+
+	jsonBytes, err := json.Marshal(entry)
+	if err != nil {
+		return fmt.Errorf("failed to marshal order failure: %w", err)
+	}
+	if _, err := ml.failFile.WriteString(string(jsonBytes) + "\n"); err != nil {
+		return fmt.Errorf("failed to write order-failure log: %w", err)
+	}
+	ml.failFile.Sync()
+
+	return nil
+}
+
 // calculateMetrics computes all performance metrics from closed positions
 func (ml *MarketLogger) calculateMetrics(
 	marketID string,
@@ -295,6 +348,12 @@ func (ml *MarketLogger) Close() error {
 	if ml.jsonFile != nil {
 		if err := ml.jsonFile.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("failed to close JSON file: %w", err))
+		}
+	}
+
+	if ml.failFile != nil {
+		if err := ml.failFile.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("failed to close order-failure file: %w", err))
 		}
 	}
 

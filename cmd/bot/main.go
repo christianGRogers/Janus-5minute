@@ -265,6 +265,11 @@ func main() {
 					orderID, err := tradingEngine.PlaceOrderWithOutcome(signal.MarketID, signal.Side, signal.Price, signal.Size, signal.AvailableLiquidity, signal.Outcome)
 					if err != nil {
 						log.Printf("❌ Strategy order failed: %v", err)
+						if marketLogger != nil {
+							if logErr := marketLogger.LogOrderFailure(signal.MarketID, signal.Side, signal.Outcome, signal.Price, signal.Size, err); logErr != nil {
+								log.Printf("⚠️  Failed to log order failure: %v", logErr)
+							}
+						}
 					} else {
 						log.Printf("✅ %s Strategy placed %s order: %s @ %.2f x %.0f shares (%s)", strategy.Name(), signal.Side, orderID, signal.Price, signal.Size, signal.Outcome)
 						strategy.OnOrderPlaced(signal.MarketID, signal.Side, signal.Price, signal.Size)
