@@ -37,6 +37,12 @@ type SwayPrediction struct {
 	FeaturesOK      bool
 	RemainingAtPred int
 	Timestamp       time.Time
+
+	// Raw JSON captured for the comprehensive trade log: the exact payload sent
+	// to the model (price history, timing) and the exact predictor response
+	// (outcome, probs, spot signals, full feature vector).
+	ModelInputJSON  string
+	ModelOutputJSON string
 }
 
 // priceTick is one order-book mid-price observation.
@@ -112,6 +118,15 @@ type SwayStrategy struct {
 	lossCooldown   time.Duration
 	tradeHaltUntil time.Time
 
+	// Validation/debug: when shutdownOnLossEnabled, the first realised loss sets
+	// `stopped` (guarded by retrainingMu), permanently disabling new BUYs so the
+	// frozen state + trade log can be inspected. tradeLogPath is a JSONL file
+	// where every trade's model input/output + market data is appended.
+	shutdownOnLossEnabled bool
+	stopped               bool
+	tradeLogPath          string
+	tradeLogMu            sync.Mutex
+
 	// Session-wide prediction stats for dashboard display.
 	sessionPredCount int
 	sessionConfSum   float64
@@ -139,6 +154,10 @@ type SwayStrategy struct {
 //	SWAY_MAX_REMAINING  – only trade at/under this seconds-remaining (default 60)
 //	SWAY_LOSS_COOLDOWN_SEC – pause new BUYs this many seconds after a realised
 //	                      loss (default 900; 0 disables)
+//	SWAY_SHUTDOWN_ON_LOSS – "1"/"true": permanently stop the model on the first
+//	                      realised loss (validation mode; default off)
+//	SWAY_TRADE_LOG      – JSONL file for per-trade model input/output + market
+//	                      data (default "trade_log.jsonl"; "off" disables)
 // envFloat returns the float value of env var `key`, or `def` if unset/invalid.
 func envFloat(key string, def float64) float64 {
 	if v := os.Getenv(key); v != "" {
@@ -230,8 +249,19 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 	// disable.
 	lossCooldown := time.Duration(envInt("SWAY_LOSS_COOLDOWN_SEC", 900)) * time.Second
 
-	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | lossCooldown=%s | stopLoss=$%.2f/share",
-		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, lossCooldown, stopLossOffset)
+	// Validation/debug knobs.
+	shutdownOnLoss := os.Getenv("SWAY_SHUTDOWN_ON_LOSS") == "1" ||
+		strings.EqualFold(os.Getenv("SWAY_SHUTDOWN_ON_LOSS"), "true")
+	tradeLogPath := os.Getenv("SWAY_TRADE_LOG")
+	if tradeLogPath == "" {
+		tradeLogPath = "trade_log.jsonl" // on by default; set SWAY_TRADE_LOG=off to disable
+	}
+	if strings.EqualFold(tradeLogPath, "off") || strings.EqualFold(tradeLogPath, "none") {
+		tradeLogPath = ""
+	}
+
+	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | lossCooldown=%s | shutdownOnLoss=%v | tradeLog=%q | stopLoss=$%.2f/share",
+		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, lossCooldown, shutdownOnLoss, tradeLogPath, stopLossOffset)
 
 	s := &SwayStrategy{
 		BaseStrategy:       NewBaseStrategy(engine),
@@ -250,6 +280,8 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		minEntryPrice:      minEntryPrice,
 		minEdge:            minEdge,
 		lossCooldown:       lossCooldown,
+		shutdownOnLossEnabled: shutdownOnLoss,
+		tradeLogPath:          tradeLogPath,
 		maxRemaining:       maxRemaining,
 		pythonBin:          pythonBin,
 		modelScriptPath:    scriptPath,
@@ -458,7 +490,12 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 	ss.retrainingMu.Lock()
 	isRetraining := ss.retraining
 	haltUntil := ss.tradeHaltUntil
+	stopped := ss.stopped
 	ss.retrainingMu.Unlock()
+	if stopped {
+		// Permanently halted after a loss (SWAY_SHUTDOWN_ON_LOSS validation mode).
+		return &TradeSignal{ShouldTrade: false}
+	}
 	if isRetraining {
 		log.Printf("[Sway] Retraining in progress — BUY paused")
 		return &TradeSignal{ShouldTrade: false}
@@ -570,6 +607,30 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 
 		ss.pendingOutcome[marketID] = outcome
 
+		// Comprehensive trade-log record: model input + output + market data +
+		// gate + sizing, so a later loss can be traced to exactly this decision.
+		logFields := map[string]interface{}{
+			"market":       marketID,
+			"outcome":      outcome,
+			"side":         "BUY",
+			"remaining_s":  pred.RemainingAtPred,
+			"pred_age_s":   now.Sub(pred.Timestamp).Seconds(),
+			"raw":          pred.RawPrediction,
+			"confidence":   pred.Confidence,
+			"model_prob":   modelProb,
+			"edge":         modelProb - book.BestAskParsed,
+			"gate":         map[string]interface{}{"min_conf": ss.minConfidence, "min_edge": ss.minEdge, "min_price": ss.minEntryPrice, "max_price": ss.maxEntryPrice, "max_remaining": ss.maxRemaining},
+			"book":         map[string]interface{}{"best_bid": book.BestBidParsed, "best_ask": book.BestAskParsed, "best_bid_size": book.BestBidSizeParsed, "best_ask_size": book.BestAskSizeParsed, "liquidity": book.LiquidityParsed},
+			"sizing":       map[string]interface{}{"balance": balance, "base_usdc": baseUSDC, "conf_scale": confScale, "position_usdc": positionUSDC, "shares": positionShares, "entry_price": book.BestAskParsed, "current_exposure": currentExposure, "max_exposure": maxExposure},
+		}
+		if pred.ModelInputJSON != "" {
+			logFields["model_input"] = json.RawMessage(pred.ModelInputJSON)
+		}
+		if pred.ModelOutputJSON != "" {
+			logFields["model_output"] = json.RawMessage(pred.ModelOutputJSON)
+		}
+		ss.logTradeEvent("BUY_DECISION", logFields)
+
 		return &TradeSignal{
 			ShouldTrade:        true,
 			MarketID:           marketID,
@@ -678,6 +739,8 @@ func (ss *SwayStrategy) runPrediction(marketID string, marketStart int64, elapse
 		FeaturesOK:      result.FeaturesOK,
 		RemainingAtPred: remaining,
 		Timestamp:       now,
+		ModelInputJSON:  string(inputJSON),
+		ModelOutputJSON: string(out),
 	}
 
 	ss.predMu.Lock()
@@ -764,6 +827,11 @@ func (ss *SwayStrategy) OnOrderPlaced(marketID string, side string, price float6
 		stopAt := ss.positionEntryPrice[marketID] - stopLossOffset
 		log.Printf("[Sway] Order recorded | market=%s | BUY %.1f @ %.4f | avgEntry=%.4f | stopLoss=%.4f | exposure=$%.2f",
 			marketID, size, price, ss.positionEntryPrice[marketID], stopAt, ss.marketExposure[marketID])
+		ss.logTradeEvent("BUY_EXECUTED", map[string]interface{}{
+			"market": marketID, "price": price, "size": size, "cost": cost,
+			"avg_entry": ss.positionEntryPrice[marketID], "stop_loss": stopAt,
+			"exposure": ss.marketExposure[marketID],
+		})
 
 	} else if side == "SELL" {
 		// Detect loss before clearing position metadata.
@@ -781,12 +849,22 @@ func (ss *SwayStrategy) OnOrderPlaced(marketID string, side string, price float6
 		if ss.marketExposure[marketID] < 0 {
 			ss.marketExposure[marketID] = 0
 		}
+		realizedPnL := (price - entryPrice) * size
 		log.Printf("[Sway] Order recorded | market=%s | SELL %.1f @ %.4f | remaining=%.1f shares | exposure=$%.2f",
 			marketID, size, price, ss.ownedInventory[marketID], ss.marketExposure[marketID])
+		ss.logTradeEvent("SELL_EXECUTED", map[string]interface{}{
+			"market": marketID, "price": price, "size": size,
+			"entry_price": entryPrice, "realized_pnl": realizedPnL, "is_loss": isLoss,
+		})
 
 		if isLoss {
-			log.Printf("[Sway] Loss detected on %s (sell %.4f < entry %.4f) — triggering retrain", marketID, price, entryPrice)
-			go ss.triggerRetrain()
+			reason := "sold below entry on " + marketID
+			log.Printf("[Sway] Loss detected on %s (sell %.4f < entry %.4f)", marketID, price, entryPrice)
+			// In validation mode this permanently stops the model; otherwise it
+			// starts the timed cooldown. Only retrain if we're not shutting down.
+			if !ss.handleLoss(reason) {
+				go ss.triggerRetrain()
+			}
 		}
 	}
 
@@ -823,6 +901,61 @@ func (ss *SwayStrategy) OnMarketWindowChange() {
 // Reset clears all internal state (alias for OnMarketWindowChange).
 func (ss *SwayStrategy) Reset() {
 	ss.OnMarketWindowChange()
+}
+
+// logTradeEvent appends one JSON record to the trade log (SWAY_TRADE_LOG). Used
+// for post-hoc "what went wrong" analysis: every decision/execution is captured
+// with the model input, model output, and market data. No-op if disabled.
+func (ss *SwayStrategy) logTradeEvent(event string, fields map[string]interface{}) {
+	if ss.tradeLogPath == "" {
+		return
+	}
+	rec := map[string]interface{}{
+		"ts":    time.Now().UTC().Format(time.RFC3339Nano),
+		"event": event,
+	}
+	for k, v := range fields {
+		rec[k] = v
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		log.Printf("[Sway] trade-log marshal failed: %v", err)
+		return
+	}
+	ss.tradeLogMu.Lock()
+	defer ss.tradeLogMu.Unlock()
+	f, err := os.OpenFile(ss.tradeLogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		log.Printf("[Sway] trade-log open failed: %v", err)
+		return
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		log.Printf("[Sway] trade-log write failed: %v", err)
+	}
+}
+
+// handleLoss reacts to a realised loss. In validation mode
+// (SWAY_SHUTDOWN_ON_LOSS) it permanently stops the model so the frozen state and
+// trade log can be inspected; otherwise it starts the timed post-loss cooldown.
+// Returns true if the model is now stopped.
+func (ss *SwayStrategy) handleLoss(reason string) bool {
+	if !ss.shutdownOnLossEnabled {
+		ss.startLossCooldown()
+		return false
+	}
+	ss.retrainingMu.Lock()
+	already := ss.stopped
+	ss.stopped = true
+	ss.retrainingMu.Unlock()
+	if !already {
+		log.Printf("[Sway] ⛔ SHUTDOWN ON LOSS — %s. New BUYs disabled; inspect trade log %q.", reason, ss.tradeLogPath)
+		ss.logTradeEvent("MODEL_STOPPED", map[string]interface{}{"reason": reason})
+		if ss.dashboard != nil {
+			ss.dashboard.SetModelStopped(reason)
+		}
+	}
+	return true
 }
 
 // startLossCooldown pauses new BUYs for lossCooldown after a realised loss,
@@ -919,10 +1052,12 @@ func (ss *SwayStrategy) checkAndRetrain() {
 	}
 
 	if count > ss.lastLossCount {
-		log.Printf("[Sway] New loss detected (%d → %d losses) — triggering retrain", ss.lastLossCount, count)
+		log.Printf("[Sway] New loss detected (%d → %d losses)", ss.lastLossCount, count)
 		ss.lastLossCount = count
-		ss.startLossCooldown()
-		ss.triggerRetrain()
+		// Validation mode stops the model; otherwise start the cooldown + retrain.
+		if !ss.handleLoss("get_loss.py reported a new realised loss") {
+			ss.triggerRetrain()
+		}
 	} else {
 		ss.lastLossCount = count
 	}

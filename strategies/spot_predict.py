@@ -33,6 +33,16 @@ MODEL_PATH = os.path.join(_DIR, "combined_model_production.pkl")
 BINANCE_HOSTS = ["https://api.binance.com", "https://data-api.binance.vision"]
 
 
+def _jsafe(v):
+    """JSON-safe float: finite -> rounded float, non-finite/non-numeric -> None.
+    Bare NaN/Inf would break the Go consumer's json.Unmarshal of the output."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(v, 6) if np.isfinite(v) else None
+
+
 def fetch_spot(market_start, elapsed, symbol="BTCUSDT"):
     """Fetch Binance 1s klines for [market_start, market_start+elapsed] (no look-ahead)."""
     end = market_start + int(elapsed)
@@ -102,6 +112,8 @@ def main():
         # underlying spot: latest price and the market-start (strike) reference
         "spot_price": round(float(spot["close"][-1]), 2),
         "spot_open": round(float(spot["open"]), 2),
+        # full engineered feature vector (complete model input, for trade-log debugging)
+        "features": {k: _jsafe(v) for k, v in f.items()},
         "model_strategy": art.get("strategy", ""),
         # model-identity fields (consumed by the Go bot's dashboard/logging)
         "model_version": "combined",
