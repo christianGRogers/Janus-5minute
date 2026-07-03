@@ -8,3 +8,6 @@ getpasphrase.py
 # Python build artifacts
 __pycache__/
 *.pyc
+
+# Runtime trade log (validation/debug)
+trade_log.jsonl

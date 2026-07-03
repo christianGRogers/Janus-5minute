@@ -100,6 +100,13 @@ type Dashboard struct {
 	// Model identity and session performance
 	modelInfo             *ModelInfo
 	retraining            bool
+
+	// Post-loss trading halt: new BUYs are paused until this time.
+	tradeHaltUntil        time.Time
+
+	// Validation shutdown-on-loss: model permanently stopped after a loss.
+	stopped               bool
+	stopReason            string
 }
 
 // MarketInfo holds current market book data
@@ -266,6 +273,23 @@ func (d *Dashboard) SetRetraining(v bool) {
 	d.retraining = v
 }
 
+// SetTradeHalt records the time until which new BUYs are paused after a loss.
+// While in the future, the MODEL section shows a post-loss halt banner.
+func (d *Dashboard) SetTradeHalt(until time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.tradeHaltUntil = until
+}
+
+// SetModelStopped marks the model as permanently halted after a loss
+// (SWAY_SHUTDOWN_ON_LOSS validation mode).
+func (d *Dashboard) SetModelStopped(reason string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.stopped = true
+	d.stopReason = reason
+}
+
 // Render outputs the dashboard to the terminal (static format that updates in place)
 // Uses ANSI codes to clear lines and reposition cursor
 func (d *Dashboard) Render() {
@@ -383,6 +407,14 @@ func (d *Dashboard) Render() {
 	// Retraining banner — shown above prediction data when active
 	if d.retraining {
 		fmt.Printf("   ⏳ RETRAINING ON LATEST MARKETS — new BUY orders paused\n")
+	}
+
+	// Validation shutdown-on-loss takes priority over the timed cooldown banner.
+	if d.stopped {
+		fmt.Printf("   ⛔ MODEL STOPPED after a loss — trading disabled (%s)\n", d.stopReason)
+	} else if remaining := time.Until(d.tradeHaltUntil); remaining > 0 {
+		// Post-loss trading-halt banner — shown while the cooldown is active.
+		fmt.Printf("   🛑 POST-LOSS HALT — new BUYs paused (%.0fs left; exits still allowed)\n", remaining.Seconds())
 	}
 
 	if d.swayState != nil && d.swayState.FeaturesOK {
