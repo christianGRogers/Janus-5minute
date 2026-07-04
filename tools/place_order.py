@@ -164,11 +164,13 @@ def place_order(token_id, price, size, side, tick_size="0.01", neg_risk=False):
         except Exception as e:
             print(f"DEBUG: Could not fetch market details: {e}, using defaults", file=sys.stderr)
         
-        print(f"DEBUG: Calling create_and_post_order with order_type=GTC, post_only=True", file=sys.stderr)
-        
+        print(f"DEBUG: Calling create_and_post_order with order_type=GTC, post_only=False", file=sys.stderr)
+
         # Create and post order with order_type parameter (v2 API)
-        # postOnly=True prevents price slippage by ensuring the order only rests on the book
-        # and doesn't match immediately at a better price (indicates slipage and we cannot set a lower limit price inside the api call, so we use postOnly to ensure the order is placed at the specified price or not at all)
+        # The strategy enters as a taker at the best ask, so the order must be
+        # allowed to cross the book (post_only=True made the exchange reject
+        # every entry with "order crosses book"). Slippage is still capped by
+        # the limit price: a GTC limit BUY can only fill at `price` or better.
         response = client.create_and_post_order(
             OrderArgs(
                 token_id=token_id,
@@ -178,7 +180,7 @@ def place_order(token_id, price, size, side, tick_size="0.01", neg_risk=False):
             ),
             options=PartialCreateOrderOptions(tick_size=tick_size, neg_risk=neg_risk),
             order_type=OrderType.GTC,  # Good Till Cancel
-            post_only=True  # Prevent slippage: order rests on book, doesn't match immediately
+            post_only=False  # taker entry: must be able to cross the book
         )
         
         print(f"DEBUG: Order response: {response}", file=sys.stderr)

@@ -26,6 +26,11 @@ import (
 const swayPredictCeil = 60  // start predicting at 60s remaining
 const swayPredictFloor = 10 // stop predicting at 10s remaining
 
+// Polymarket rejects orders below 5 shares ("Size lower than the minimum: 5").
+// With the minEntryPrice gate at 0.50, 5 shares is also always >= the $1
+// minimum notional for marketable orders.
+const minOrderShares = 5.0
+
 // stopLossOffset is the per-share price drop that triggers an exit.
 const stopLossOffset = 0.20
 
@@ -593,13 +598,21 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 		positionUSDC := math.Min(baseUSDC*confScale, maxExposure-currentExposure)
 		positionShares := positionUSDC / book.BestAskParsed
 
-		if positionShares < 0.5 {
-			continue
-		}
+		// Never take more than 75% of the resting top-of-book liquidity.
 		positionShares = math.Min(positionShares, book.BestAskSizeParsed*0.75)
-		if positionShares < 0.5 {
-			continue
+
+		// Polymarket rejects orders under 5 shares ("Size lower than the
+		// minimum: 5"), so round small orders up to the exchange minimum —
+		// but only if the bumped order still fits the per-market exposure cap
+		// and the liquidity cap; otherwise skip rather than get rejected.
+		if positionShares < minOrderShares {
+			if minOrderShares*book.BestAskParsed > maxExposure-currentExposure ||
+				minOrderShares > book.BestAskSizeParsed*0.75 {
+				continue
+			}
+			positionShares = minOrderShares
 		}
+		positionUSDC = positionShares * book.BestAskParsed
 
 		log.Printf("[Sway] BUY | market=%s | outcome=%s | conf=%.1f%% | raw=%.4f | price=%.4f | shares=%.1f | stopLoss=%.4f | predAt=%ds",
 			marketID, outcome, pred.Confidence*100, pred.RawPrediction,
