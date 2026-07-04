@@ -129,14 +129,10 @@ type SwayStrategy struct {
 	lossCooldown   time.Duration
 	tradeHaltUntil time.Time
 
-	// Validation/debug: when shutdownOnLossEnabled, the first realised loss sets
-	// `stopped` (guarded by retrainingMu), permanently disabling new BUYs so the
-	// frozen state + trade log can be inspected. tradeLogPath is a JSONL file
-	// where every trade's model input/output + market data is appended.
-	shutdownOnLossEnabled bool
-	stopped               bool
-	tradeLogPath          string
-	tradeLogMu            sync.Mutex
+	// tradeLogPath is a JSONL file where every trade's model input/output +
+	// market data is appended.
+	tradeLogPath string
+	tradeLogMu   sync.Mutex
 
 	// Session-wide prediction stats for dashboard display.
 	sessionPredCount int
@@ -168,8 +164,6 @@ type SwayStrategy struct {
 //	                      the window open, DOWN when below)
 //	SWAY_LOSS_COOLDOWN_SEC – pause new BUYs this many seconds after a realised
 //	                      loss (default 900; 0 disables)
-//	SWAY_SHUTDOWN_ON_LOSS – "1"/"true": permanently stop the model on the first
-//	                      realised loss (validation mode; default off)
 //	SWAY_TRADE_LOG      – JSONL file for per-trade model input/output + market
 //	                      data (default "trade_log.jsonl"; "off" disables)
 // envFloat returns the float value of env var `key`, or `def` if unset/invalid.
@@ -271,9 +265,6 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 	// disable.
 	lossCooldown := time.Duration(envInt("SWAY_LOSS_COOLDOWN_SEC", 900)) * time.Second
 
-	// Validation/debug knobs.
-	shutdownOnLoss := os.Getenv("SWAY_SHUTDOWN_ON_LOSS") == "1" ||
-		strings.EqualFold(os.Getenv("SWAY_SHUTDOWN_ON_LOSS"), "true")
 	tradeLogPath := os.Getenv("SWAY_TRADE_LOG")
 	if tradeLogPath == "" {
 		tradeLogPath = "trade_log.jsonl" // on by default; set SWAY_TRADE_LOG=off to disable
@@ -282,8 +273,8 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		tradeLogPath = ""
 	}
 
-	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | spotAgree=%v | lossCooldown=%s | shutdownOnLoss=%v | tradeLog=%q | stopLoss=$%.2f/share",
-		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, spotAgree, lossCooldown, shutdownOnLoss, tradeLogPath, stopLossOffset)
+	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | spotAgree=%v | lossCooldown=%s | tradeLog=%q | stopLoss=$%.2f/share",
+		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, spotAgree, lossCooldown, tradeLogPath, stopLossOffset)
 
 	s := &SwayStrategy{
 		BaseStrategy:       NewBaseStrategy(engine),
@@ -303,8 +294,7 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		minEdge:            minEdge,
 		spotAgree:          spotAgree,
 		lossCooldown:       lossCooldown,
-		shutdownOnLossEnabled: shutdownOnLoss,
-		tradeLogPath:          tradeLogPath,
+		tradeLogPath:       tradeLogPath,
 		maxRemaining:       maxRemaining,
 		pythonBin:          pythonBin,
 		modelScriptPath:    scriptPath,
@@ -513,12 +503,7 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 	ss.retrainingMu.Lock()
 	isRetraining := ss.retraining
 	haltUntil := ss.tradeHaltUntil
-	stopped := ss.stopped
 	ss.retrainingMu.Unlock()
-	if stopped {
-		// Permanently halted after a loss (SWAY_SHUTDOWN_ON_LOSS validation mode).
-		return &TradeSignal{ShouldTrade: false}
-	}
 	if isRetraining {
 		log.Printf("[Sway] Retraining in progress — BUY paused")
 		return &TradeSignal{ShouldTrade: false}
@@ -910,13 +895,9 @@ func (ss *SwayStrategy) OnOrderPlaced(marketID string, side string, price float6
 		})
 
 		if isLoss {
-			reason := "sold below entry on " + marketID
 			log.Printf("[Sway] Loss detected on %s (sell %.4f < entry %.4f)", marketID, price, entryPrice)
-			// In validation mode this permanently stops the model; otherwise it
-			// starts the timed cooldown. Only retrain if we're not shutting down.
-			if !ss.handleLoss(reason) {
-				go ss.triggerRetrain()
-			}
+			ss.startLossCooldown()
+			go ss.triggerRetrain()
 		}
 	}
 
@@ -985,29 +966,6 @@ func (ss *SwayStrategy) logTradeEvent(event string, fields map[string]interface{
 	if _, err := f.Write(append(line, '\n')); err != nil {
 		log.Printf("[Sway] trade-log write failed: %v", err)
 	}
-}
-
-// handleLoss reacts to a realised loss. In validation mode
-// (SWAY_SHUTDOWN_ON_LOSS) it permanently stops the model so the frozen state and
-// trade log can be inspected; otherwise it starts the timed post-loss cooldown.
-// Returns true if the model is now stopped.
-func (ss *SwayStrategy) handleLoss(reason string) bool {
-	if !ss.shutdownOnLossEnabled {
-		ss.startLossCooldown()
-		return false
-	}
-	ss.retrainingMu.Lock()
-	already := ss.stopped
-	ss.stopped = true
-	ss.retrainingMu.Unlock()
-	if !already {
-		log.Printf("[Sway] ⛔ SHUTDOWN ON LOSS — %s. New BUYs disabled; inspect trade log %q.", reason, ss.tradeLogPath)
-		ss.logTradeEvent("MODEL_STOPPED", map[string]interface{}{"reason": reason})
-		if ss.dashboard != nil {
-			ss.dashboard.SetModelStopped(reason)
-		}
-	}
-	return true
 }
 
 // startLossCooldown pauses new BUYs for lossCooldown after a realised loss,
@@ -1106,10 +1064,8 @@ func (ss *SwayStrategy) checkAndRetrain() {
 	if count > ss.lastLossCount {
 		log.Printf("[Sway] New loss detected (%d → %d losses)", ss.lastLossCount, count)
 		ss.lastLossCount = count
-		// Validation mode stops the model; otherwise start the cooldown + retrain.
-		if !ss.handleLoss("get_loss.py reported a new realised loss") {
-			ss.triggerRetrain()
-		}
+		ss.startLossCooldown()
+		ss.triggerRetrain()
 	} else {
 		ss.lastLossCount = count
 	}
