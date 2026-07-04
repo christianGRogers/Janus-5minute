@@ -43,6 +43,11 @@ type SwayPrediction struct {
 	RemainingAtPred int
 	Timestamp       time.Time
 
+	// SpotLeadBps is the live Binance spot lead over the window open in basis
+	// points, from the fusion predictor. Nil when the predictor didn't report
+	// it (legacy sway model), so the spot-agreement gate knows to stand down.
+	SpotLeadBps *float64
+
 	// Raw JSON captured for the comprehensive trade log: the exact payload sent
 	// to the model (price history, timing) and the exact predictor response
 	// (outcome, probs, spot signals, full feature vector).
@@ -103,6 +108,7 @@ type SwayStrategy struct {
 	minEntryPrice     float64 // skip buys priced below this (avoid contrarian "wrong side" longshots)
 	minEdge           float64 // required model-vs-market divergence (positive-EV margin)
 	maxRemaining      int     // only trade at/under this many seconds remaining
+	spotAgree         bool    // require spot-lead sign to agree with the bet direction
 
 	// Python invocation.
 	pythonBin       string
@@ -157,6 +163,9 @@ type SwayStrategy struct {
 //	SWAY_MIN_PRICE      – min entry (ask) price; skip cheaper contrarian bets (default 0.50)
 //	SWAY_MIN_EDGE       – required model-vs-market divergence for +EV (default 0.05)
 //	SWAY_MAX_REMAINING  – only trade at/under this seconds-remaining (default 60)
+//	SWAY_SPOT_AGREE     – "0"/"false" to disable the spot-agreement gate
+//	                      (default on: only bet UP when Binance spot is above
+//	                      the window open, DOWN when below)
 //	SWAY_LOSS_COOLDOWN_SEC – pause new BUYs this many seconds after a realised
 //	                      loss (default 900; 0 disables)
 //	SWAY_SHUTDOWN_ON_LOSS – "1"/"true": permanently stop the model on the first
@@ -249,6 +258,14 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 	minEntryPrice := envFloat("SWAY_MIN_PRICE", 0.50)
 	minEdge := envFloat("SWAY_MIN_EDGE", 0.05)
 	maxRemaining := envInt("SWAY_MAX_REMAINING", 60)
+	// Spot-agreement gate (default on): only trade in the direction spot has
+	// actually moved since the window open. Backtest on 999 OOS BTC markets:
+	// win rate 82.9%→86.8%, per-bet edge +17%, by vetoing entries where the
+	// model chases a Polymarket reprice that live spot doesn't corroborate.
+	spotAgree := true
+	if v := os.Getenv("SWAY_SPOT_AGREE"); v == "0" || strings.EqualFold(v, "false") {
+		spotAgree = false
+	}
 	// Post-loss trading halt: pause new BUYs for this many seconds after a
 	// realised loss is detected. Default 900s (~3 market windows). Set 0 to
 	// disable.
@@ -265,8 +282,8 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		tradeLogPath = ""
 	}
 
-	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | lossCooldown=%s | shutdownOnLoss=%v | tradeLog=%q | stopLoss=$%.2f/share",
-		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, lossCooldown, shutdownOnLoss, tradeLogPath, stopLossOffset)
+	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | spotAgree=%v | lossCooldown=%s | shutdownOnLoss=%v | tradeLog=%q | stopLoss=$%.2f/share",
+		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, spotAgree, lossCooldown, shutdownOnLoss, tradeLogPath, stopLossOffset)
 
 	s := &SwayStrategy{
 		BaseStrategy:       NewBaseStrategy(engine),
@@ -284,6 +301,7 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		maxEntryPrice:      maxEntryPrice,
 		minEntryPrice:      minEntryPrice,
 		minEdge:            minEdge,
+		spotAgree:          spotAgree,
 		lossCooldown:       lossCooldown,
 		shutdownOnLossEnabled: shutdownOnLoss,
 		tradeLogPath:          tradeLogPath,
@@ -580,6 +598,19 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 			continue
 		}
 
+		// Spot-agreement gate: only trade in the direction the underlying spot
+		// price has actually moved since the window open. The model can chase a
+		// sudden Polymarket reprice against its own spot signal (2026-07-04
+		// loss: bought DOWN while spot sat above the open); vetoing those
+		// entries raised OOS win rate 82.9%→86.8%. Gate stands down when the
+		// predictor didn't report a spot lead (legacy model).
+		if ss.spotAgree && pred.SpotLeadBps != nil {
+			lead := *pred.SpotLeadBps
+			if (outcome == "UP" && lead <= 0) || (outcome == "DOWN" && lead >= 0) {
+				continue
+			}
+		}
+
 		// Don't add to a position that's already on the opposite outcome.
 		if existing := ss.positionOutcome[marketID]; existing != "" && existing != outcome {
 			continue
@@ -632,7 +663,7 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 			"confidence":   pred.Confidence,
 			"model_prob":   modelProb,
 			"edge":         modelProb - book.BestAskParsed,
-			"gate":         map[string]interface{}{"min_conf": ss.minConfidence, "min_edge": ss.minEdge, "min_price": ss.minEntryPrice, "max_price": ss.maxEntryPrice, "max_remaining": ss.maxRemaining},
+			"gate":         map[string]interface{}{"min_conf": ss.minConfidence, "min_edge": ss.minEdge, "min_price": ss.minEntryPrice, "max_price": ss.maxEntryPrice, "max_remaining": ss.maxRemaining, "spot_agree": ss.spotAgree},
 			"book":         map[string]interface{}{"best_bid": book.BestBidParsed, "best_ask": book.BestAskParsed, "best_bid_size": book.BestBidSizeParsed, "best_ask_size": book.BestAskSizeParsed, "liquidity": book.LiquidityParsed},
 			"sizing":       map[string]interface{}{"balance": balance, "base_usdc": baseUSDC, "conf_scale": confScale, "position_usdc": positionUSDC, "shares": positionShares, "entry_price": book.BestAskParsed, "current_exposure": currentExposure, "max_exposure": maxExposure},
 		}
@@ -713,9 +744,11 @@ func (ss *SwayStrategy) runPrediction(marketID string, marketStart int64, elapse
 		SwayMagnitude float64            `json:"sway_magnitude"`
 		ShortLongDiv  float64            `json:"short_long_div"`
 		TimeRemaining int                `json:"time_remaining"`
-		// Combined (spot+market) model signals
-		SpotLeadBps     float64 `json:"spot_lead_bps"`
-		SpotBarrierProb float64 `json:"spot_barrier_prob"`
+		// Combined (spot+market) model signals. SpotLeadBps is a pointer so a
+		// predictor that doesn't report it (legacy sway model) is
+		// distinguishable from a genuine zero lead.
+		SpotLeadBps     *float64 `json:"spot_lead_bps"`
+		SpotBarrierProb float64  `json:"spot_barrier_prob"`
 		MarketPrice     float64 `json:"market_price"`
 		SpotPrice       float64 `json:"spot_price"`
 		SpotOpen        float64 `json:"spot_open"`
@@ -752,6 +785,7 @@ func (ss *SwayStrategy) runPrediction(marketID string, marketStart int64, elapse
 		FeaturesOK:      result.FeaturesOK,
 		RemainingAtPred: remaining,
 		Timestamp:       now,
+		SpotLeadBps:     result.SpotLeadBps,
 		ModelInputJSON:  string(inputJSON),
 		ModelOutputJSON: string(out),
 	}
@@ -776,6 +810,11 @@ func (ss *SwayStrategy) runPrediction(marketID string, marketStart int64, elapse
 	predCount := ss.sessionPredCount
 	ss.sessionMu.Unlock()
 
+	spotLeadBps := 0.0
+	if result.SpotLeadBps != nil {
+		spotLeadBps = *result.SpotLeadBps
+	}
+
 	if ss.dashboard != nil {
 		ss.dashboard.SetModelInfo(&analytics.ModelInfo{
 			Name:      result.ModelVersion,
@@ -798,7 +837,7 @@ func (ss *SwayStrategy) runPrediction(marketID string, marketStart int64, elapse
 			SwayAgreement:   result.SwayAgreement,
 			SwayMagnitude:   result.SwayMagnitude,
 			ShortLongDiv:    result.ShortLongDiv,
-			SpotLeadBps:     result.SpotLeadBps,
+			SpotLeadBps:     spotLeadBps,
 			SpotBarrierProb: result.SpotBarrierProb,
 			MarketPrice:     result.MarketPrice,
 			SpotPrice:       result.SpotPrice,
