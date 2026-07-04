@@ -110,6 +110,19 @@ type SwayStrategy struct {
 	maxRemaining      int     // only trade at/under this many seconds remaining
 	spotAgree         bool    // require spot-lead sign to agree with the bet direction
 
+	// Low-balance recovery mode: below recoveryBalance, switch from the
+	// edge-seeking [minEntryPrice, maxEntryPrice] band to buying near-certain
+	// favorites in [recoveryMinPrice, recoveryMaxPrice] for small compounding
+	// wins, with a wider per-market exposure fraction (recoveryExposure) so a
+	// 5-share minimum order can fit at 0.9+ prices. The edge gate is relaxed
+	// to "model must not disagree" (modelProb >= ask); confidence, spot-agree
+	// and the stop-loss still apply.
+	recoveryBalance  float64 // enter recovery mode below this balance; 0 disables
+	recoveryMinPrice float64
+	recoveryMaxPrice float64
+	recoveryExposure float64 // fraction of balance per market while recovering
+	inRecovery       bool    // last observed mode, for transition logging
+
 	// Python invocation.
 	pythonBin       string
 	modelScriptPath string
@@ -164,6 +177,12 @@ type SwayStrategy struct {
 //	                      the window open, DOWN when below)
 //	SWAY_LOSS_COOLDOWN_SEC – pause new BUYs this many seconds after a realised
 //	                      loss (default 900; 0 disables)
+//	SWAY_RECOVERY_BAL   – below this balance, trade the price-based recovery
+//	                      band instead of the edge band (default 10; 0 disables)
+//	SWAY_RECOVERY_MIN_PRICE / SWAY_RECOVERY_MAX_PRICE – recovery entry band
+//	                      (defaults 0.90 / 0.99)
+//	SWAY_RECOVERY_EXPOSURE – per-market exposure fraction while recovering
+//	                      (default 0.65; must cover 5 shares at 0.9+ prices)
 //	SWAY_TRADE_LOG      – JSONL file for per-trade model input/output + market
 //	                      data (default "trade_log.jsonl"; "off" disables)
 // envFloat returns the float value of env var `key`, or `def` if unset/invalid.
@@ -265,6 +284,12 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 	// disable.
 	lossCooldown := time.Duration(envInt("SWAY_LOSS_COOLDOWN_SEC", 900)) * time.Second
 
+	// Low-balance recovery mode thresholds (see struct docs).
+	recoveryBal := envFloat("SWAY_RECOVERY_BAL", 10.0)
+	recoveryMinPrice := envFloat("SWAY_RECOVERY_MIN_PRICE", 0.90)
+	recoveryMaxPrice := envFloat("SWAY_RECOVERY_MAX_PRICE", 0.99)
+	recoveryExposure := envFloat("SWAY_RECOVERY_EXPOSURE", 0.65)
+
 	tradeLogPath := os.Getenv("SWAY_TRADE_LOG")
 	if tradeLogPath == "" {
 		tradeLogPath = "trade_log.jsonl" // on by default; set SWAY_TRADE_LOG=off to disable
@@ -273,8 +298,8 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		tradeLogPath = ""
 	}
 
-	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | spotAgree=%v | lossCooldown=%s | tradeLog=%q | stopLoss=$%.2f/share",
-		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, spotAgree, lossCooldown, tradeLogPath, stopLossOffset)
+	log.Printf("[Sway] Initializing SwayStrategy | python=%s | script=%s | minConf=%.2f | minPrice=%.2f | maxPrice=%.2f | minEdge=%.2f | maxRem=%ds | spotAgree=%v | lossCooldown=%s | tradeLog=%q | stopLoss=$%.2f/share | recovery(bal<%.2f: %.2f-%.2f, expo %.0f%%)",
+		pythonBin, scriptPath, minConf, minEntryPrice, maxEntryPrice, minEdge, maxRemaining, spotAgree, lossCooldown, tradeLogPath, stopLossOffset, recoveryBal, recoveryMinPrice, recoveryMaxPrice, recoveryExposure*100)
 
 	s := &SwayStrategy{
 		BaseStrategy:       NewBaseStrategy(engine),
@@ -294,6 +319,10 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		minEdge:            minEdge,
 		spotAgree:          spotAgree,
 		lossCooldown:       lossCooldown,
+		recoveryBalance:    recoveryBal,
+		recoveryMinPrice:   recoveryMinPrice,
+		recoveryMaxPrice:   recoveryMaxPrice,
+		recoveryExposure:   recoveryExposure,
 		tradeLogPath:       tradeLogPath,
 		maxRemaining:       maxRemaining,
 		pythonBin:          pythonBin,
@@ -515,6 +544,30 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 		return &TradeSignal{ShouldTrade: false}
 	}
 
+	// Pick the entry regime for this tick. Below recoveryBalance the account
+	// can't afford the edge band (a 5-share order at 0.5-0.8 doesn't fit 35%
+	// exposure), so switch to the price-based recovery band: buy near-certain
+	// favorites for small wins until the balance can fund the edge band again.
+	// Recovery relaxes minEdge to 0 (model must not disagree with the ask) and
+	// widens the per-market exposure fraction so 5 shares fit at 0.9+ prices.
+	balance := ss.Engine.GetBalance()
+	recovery := ss.recoveryBalance > 0 && balance < ss.recoveryBalance
+	minEntry, maxEntry := ss.minEntryPrice, ss.maxEntryPrice
+	minEdge, capFrac := ss.minEdge, ss.maxMarketExposure
+	if recovery {
+		minEntry, maxEntry = ss.recoveryMinPrice, ss.recoveryMaxPrice
+		minEdge, capFrac = 0.0, ss.recoveryExposure
+	}
+	if recovery != ss.inRecovery {
+		ss.inRecovery = recovery
+		if recovery {
+			log.Printf("[Sway] ⚠️ RECOVERY MODE — balance $%.2f < $%.2f: trading %.2f-%.2f favorites (expo %.0f%%) until the edge band is affordable",
+				balance, ss.recoveryBalance, minEntry, maxEntry, capFrac*100)
+		} else {
+			log.Printf("[Sway] Recovery mode OFF — balance $%.2f: back to the %.2f-%.2f edge band", balance, minEntry, maxEntry)
+		}
+	}
+
 	for cacheKey, book := range markets {
 		if book == nil || book.BestAskParsed == 0 {
 			continue
@@ -563,23 +616,17 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 		if outcome == "DOWN" {
 			modelProb = 1.0 - pred.RawPrediction
 		}
-		if modelProb-book.BestAskParsed < ss.minEdge {
+		if modelProb-book.BestAskParsed < minEdge {
 			continue
 		}
 
-		// Avoid negative-skew near-resolution bets: at prices near 1.0 the win
-		// margin is a few cents while a loss costs the whole stake, so one loss
-		// wipes ~12 wins. Skip anything priced above maxEntryPrice.
-		if book.BestAskParsed > ss.maxEntryPrice {
-			continue
-		}
-
-		// Avoid contrarian "wrong side" longshots: an outcome the market prices
-		// below minEntryPrice is one the crowd thinks is unlikely. On fast 5-min
-		// markets a large model-vs-ask edge at a low ask is usually the model
-		// being wrong (adverse selection), so skip it and only trade the
-		// market's favored side.
-		if book.BestAskParsed < ss.minEntryPrice {
+		// Entry-price band. Normal mode avoids negative-skew near-resolution
+		// bets (above maxEntryPrice one loss wipes ~12 wins) and contrarian
+		// "wrong side" longshots (below minEntryPrice the resting ask is
+		// usually better-informed than the model). Recovery mode deliberately
+		// inverts this: it lives in the 0.9+ favorite band, accepting the
+		// negative skew for a high win rate while the balance rebuilds.
+		if book.BestAskParsed > maxEntry || book.BestAskParsed < minEntry {
 			continue
 		}
 
@@ -601,9 +648,8 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 			continue
 		}
 
-		balance := ss.Engine.GetBalance()
 		currentExposure := ss.marketExposure[marketID]
-		maxExposure := balance * ss.maxMarketExposure
+		maxExposure := balance * capFrac
 		if currentExposure >= maxExposure {
 			continue
 		}
@@ -630,8 +676,12 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 		}
 		positionUSDC = positionShares * book.BestAskParsed
 
-		log.Printf("[Sway] BUY | market=%s | outcome=%s | conf=%.1f%% | raw=%.4f | price=%.4f | shares=%.1f | stopLoss=%.4f | predAt=%ds",
-			marketID, outcome, pred.Confidence*100, pred.RawPrediction,
+		mode := "edge"
+		if recovery {
+			mode = "recovery"
+		}
+		log.Printf("[Sway] BUY | market=%s | outcome=%s | mode=%s | conf=%.1f%% | raw=%.4f | price=%.4f | shares=%.1f | stopLoss=%.4f | predAt=%ds",
+			marketID, outcome, mode, pred.Confidence*100, pred.RawPrediction,
 			book.BestAskParsed, positionShares, book.BestAskParsed-stopLossOffset, pred.RemainingAtPred)
 
 		ss.pendingOutcome[marketID] = outcome
@@ -648,7 +698,7 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 			"confidence":   pred.Confidence,
 			"model_prob":   modelProb,
 			"edge":         modelProb - book.BestAskParsed,
-			"gate":         map[string]interface{}{"min_conf": ss.minConfidence, "min_edge": ss.minEdge, "min_price": ss.minEntryPrice, "max_price": ss.maxEntryPrice, "max_remaining": ss.maxRemaining, "spot_agree": ss.spotAgree},
+			"gate":         map[string]interface{}{"min_conf": ss.minConfidence, "min_edge": minEdge, "min_price": minEntry, "max_price": maxEntry, "max_remaining": ss.maxRemaining, "spot_agree": ss.spotAgree, "recovery": recovery, "exposure_frac": capFrac},
 			"book":         map[string]interface{}{"best_bid": book.BestBidParsed, "best_ask": book.BestAskParsed, "best_bid_size": book.BestBidSizeParsed, "best_ask_size": book.BestAskSizeParsed, "liquidity": book.LiquidityParsed},
 			"sizing":       map[string]interface{}{"balance": balance, "base_usdc": baseUSDC, "conf_scale": confScale, "position_usdc": positionUSDC, "shares": positionShares, "entry_price": book.BestAskParsed, "current_exposure": currentExposure, "max_exposure": maxExposure},
 		}
