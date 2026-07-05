@@ -1,9 +1,11 @@
 name: Build and Release
 
 on:
-  push:
-    branches:
-      - main
+  # Automatic build/release on push disabled — trigger manually from the
+  # Actions tab (workflow_dispatch) when a release is actually wanted.
+  # push:
+  #   branches:
+  #     - main
   workflow_dispatch:
 
 permissions:
