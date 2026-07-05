@@ -33,6 +33,11 @@ const swayPredictFloor = 10 // stop predicting at 10s remaining
 // after a min-size rejection (see TradeSignal.MinSizeFallback).
 const minOrderShares = 5.0
 
+// Marketable orders below $1 notional are rejected ("invalid amount for a
+// marketable BUY order"). Stakes under this are bumped up to it, with a
+// small margin for price rounding.
+const minOrderNotional = 1.05
+
 // stopLossOffset is the per-share price drop that triggers an exit.
 const stopLossOffset = 0.20
 
@@ -754,11 +759,22 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 		if positionShares < 0.5 {
 			continue
 		}
-		// Marketable orders need >= $1 notional.
-		if positionShares*book.BestAskParsed < 1.0 {
-			continue
-		}
 		positionUSDC = positionShares * book.BestAskParsed
+
+		// Marketable orders need >= $1 notional. At small balances the 20%
+		// stake falls under that (0.20 x $4.94 = $0.99) — bump to the minimum
+		// rather than silently starving, as long as it fits the remaining
+		// exposure headroom and the book's liquidity.
+		if positionUSDC < minOrderNotional {
+			if minOrderNotional > maxExposure-currentExposure {
+				continue
+			}
+			positionUSDC = minOrderNotional
+			positionShares = positionUSDC / book.BestAskParsed
+			if positionShares > book.BestAskSizeParsed*0.75 {
+				continue
+			}
+		}
 
 		// Some (fast-moving) books enforce a 5-share exchange minimum, others
 		// don't — so place the naturally-sized order first. Only if it gets
