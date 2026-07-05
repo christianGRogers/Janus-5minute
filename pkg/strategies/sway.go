@@ -3,6 +3,7 @@ package strategies
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"log"
 	"math"
 	"os"
@@ -112,6 +113,17 @@ type SwayStrategy struct {
 	spotAgree         bool    // require spot-lead sign to agree with the bet direction
 	minSizeRetryEdge  float64 // min edge to retry a min-size-rejected order at 5 shares
 
+	// Spot-side exit: while holding a position, watch live Binance spot and
+	// exit when it turns against the held outcome — the cause — instead of
+	// waiting for the Polymarket bid to crash — the effect, which lags spot
+	// by 2-17s. Also gates the book stop-loss: a bid below the stop is only
+	// acted on if spot actually disagrees with the position (kills the
+	// whipsaw stops that sold eventual winners at the bottom of book flickers).
+	spotMon         *spotMonitor
+	spotExitBps     float64        // exit when spot is against the position by >= this many bps (0 disables)
+	spotExitTicks   int            // ...for this many consecutive strategy ticks
+	spotAgainstTick map[string]int // marketID -> consecutive against-ticks
+
 	// Low-balance recovery mode: below recoveryBalance, switch from the
 	// edge-seeking [minEntryPrice, maxEntryPrice] band to buying near-certain
 	// favorites in [recoveryMinPrice, recoveryMaxPrice] for small compounding
@@ -188,6 +200,11 @@ type SwayStrategy struct {
 //	SWAY_RETRY_MIN_EDGE – if an order is rejected by a book's 5-share
 //	                      minimum, retry once at 5 shares when the model-vs-ask
 //	                      edge is at least this (default 0.10; -1 disables)
+//	SWAY_SPOT_EXIT_BPS  – exit a position when live Binance spot moves against
+//	                      it by at least this many bps vs the window open
+//	                      (default 1.0; 0 disables the spot monitor entirely)
+//	SWAY_SPOT_EXIT_TICKS – consecutive seconds the spot move must persist
+//	                      before exiting (default 2)
 //	SWAY_TRADE_LOG      – JSONL file for per-trade model input/output + market
 //	                      data (default "trade_log.jsonl"; "off" disables)
 // envFloat returns the float value of env var `key`, or `def` if unset/invalid.
@@ -292,6 +309,13 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 	// Min edge to justify retrying a min-size-rejected order at 5 shares.
 	minSizeRetryEdge := envFloat("SWAY_RETRY_MIN_EDGE", 0.10)
 
+	// Spot-side exit thresholds. Calibration from the 2026-07-04/05 losses:
+	// the boundary reversals that killed held positions were 1.6-5 bps moves
+	// through the open; a 1.0 bps trigger with 2s persistence catches those
+	// while ignoring sub-bp jitter.
+	spotExitBps := envFloat("SWAY_SPOT_EXIT_BPS", 1.0)
+	spotExitTicks := envInt("SWAY_SPOT_EXIT_TICKS", 2)
+
 	// Low-balance recovery mode thresholds (see struct docs).
 	recoveryBal := envFloat("SWAY_RECOVERY_BAL", 10.0)
 	recoveryMinPrice := envFloat("SWAY_RECOVERY_MIN_PRICE", 0.90)
@@ -327,6 +351,9 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		minEdge:            minEdge,
 		spotAgree:          spotAgree,
 		minSizeRetryEdge:   minSizeRetryEdge,
+		spotExitBps:        spotExitBps,
+		spotExitTicks:      spotExitTicks,
+		spotAgainstTick:    make(map[string]int),
 		lossCooldown:       lossCooldown,
 		recoveryBalance:    recoveryBal,
 		recoveryMinPrice:   recoveryMinPrice,
@@ -343,6 +370,14 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		lastLossCount:      -1,
 	}
 	s.Config.RiskTolerance = 0.20
+
+	// Live spot watcher for exits (see spot_monitor.go). Only runs I/O while
+	// a position is held.
+	if spotExitBps > 0 {
+		s.spotMon = newSpotMonitor(asset)
+		log.Printf("[Sway] Spot-exit monitor on: exit if spot is %.1f bps against the position for %d ticks; book stop-loss requires spot confirmation",
+			spotExitBps, spotExitTicks)
+	}
 
 	// Retrain immediately on startup so the model reflects the latest market regime.
 	s.triggerRetrain()
@@ -493,6 +528,44 @@ func (ss *SwayStrategy) checkExits(markets map[string]*polymarket.MarketBook, no
 
 		stopTriggered := book.BestBidParsed <= stopPrice
 
+		// Spot-side exit: live Binance spot moving against the held outcome is
+		// the leading signal — the book bid follows it by 2-17s. Track how many
+		// consecutive ticks spot has been >= spotExitBps through the open on the
+		// wrong side; exit once it persists spotExitTicks.
+		spotFlip := false
+		spotFresh := false
+		leadBps := 0.0
+		if ss.spotMon != nil {
+			if start, ok := swayParseMarketStart(marketID); ok {
+				if lead, open, fresh := ss.spotMon.leadFor(start); fresh && open > 0 {
+					spotFresh = true
+					leadBps = lead / open * 1e4
+					against := (heldOutcome == "UP" && leadBps <= -ss.spotExitBps) ||
+						(heldOutcome == "DOWN" && leadBps >= ss.spotExitBps)
+					if against {
+						ss.spotAgainstTick[marketID]++
+					} else {
+						ss.spotAgainstTick[marketID] = 0
+					}
+					spotFlip = ss.spotAgainstTick[marketID] >= ss.spotExitTicks
+				}
+			}
+		}
+
+		// The book stop-loss needs spot confirmation: a bid under the stop
+		// while spot still favors the position is a book flicker, not a loss
+		// (4 of the first 6 live stops sold eventual winners at the bottom).
+		// Without fresh spot data the stop acts alone, as before.
+		if stopTriggered && spotFresh {
+			favorable := (heldOutcome == "UP" && leadBps > 0) ||
+				(heldOutcome == "DOWN" && leadBps < 0)
+			if favorable {
+				log.Printf("[Sway] Stop suppressed | market=%s | bid %.2f <= stop %.2f but spot %+.2f bps still favors %s",
+					marketID, book.BestBidParsed, stopPrice, leadBps, heldOutcome)
+				stopTriggered = false
+			}
+		}
+
 		// Outcome flip: fresh prediction (≤35s old, conf ≥ threshold) disagrees.
 		flipTriggered := false
 		ss.predMu.Lock()
@@ -505,13 +578,16 @@ func (ss *SwayStrategy) checkExits(markets map[string]*polymarket.MarketBook, no
 			flipTriggered = true
 		}
 
-		if !stopTriggered && !flipTriggered {
+		if !stopTriggered && !flipTriggered && !spotFlip {
 			continue
 		}
 
 		reason := "outcome_flip"
 		if stopTriggered {
 			reason = "stop_loss"
+		}
+		if spotFlip {
+			reason = "spot_flip"
 		}
 
 		// Sell as many shares as the best bid can absorb this tick.
@@ -520,8 +596,12 @@ func (ss *SwayStrategy) checkExits(markets map[string]*polymarket.MarketBook, no
 			sellShares = shares // try anyway if liquidity is very low
 		}
 
-		log.Printf("[Sway] SELL | reason=%s | market=%s | held=%s | shares=%.1f | bid=%.4f | entry=%.4f | stopAt=%.4f",
-			reason, marketID, heldOutcome, sellShares, book.BestBidParsed, entryPrice, stopPrice)
+		spotNote := "n/a"
+		if spotFresh {
+			spotNote = fmt.Sprintf("%+.2f bps", leadBps)
+		}
+		log.Printf("[Sway] SELL | reason=%s | market=%s | held=%s | shares=%.1f | bid=%.4f | entry=%.4f | stopAt=%.4f | spot=%s",
+			reason, marketID, heldOutcome, sellShares, book.BestBidParsed, entryPrice, stopPrice, spotNote)
 
 		return &TradeSignal{
 			ShouldTrade:        true,
@@ -930,6 +1010,13 @@ func (ss *SwayStrategy) OnOrderPlaced(marketID string, side string, price float6
 			delete(ss.pendingOutcome, marketID)
 		}
 
+		// Start watching live spot for this window so exits can react to it.
+		if ss.spotMon != nil {
+			if start, ok := swayParseMarketStart(marketID); ok {
+				ss.spotMon.watch(start)
+			}
+		}
+
 		stopAt := ss.positionEntryPrice[marketID] - stopLossOffset
 		log.Printf("[Sway] Order recorded | market=%s | BUY %.1f @ %.4f | avgEntry=%.4f | stopLoss=%.4f | exposure=$%.2f",
 			marketID, size, price, ss.positionEntryPrice[marketID], stopAt, ss.marketExposure[marketID])
@@ -992,6 +1079,7 @@ func (ss *SwayStrategy) OnMarketWindowChange() {
 	ss.marketExposure = make(map[string]float64)
 	ss.positionOutcome = make(map[string]string)
 	ss.positionEntryPrice = make(map[string]float64)
+	ss.spotAgainstTick = make(map[string]int)
 	ss.pendingOutcome = make(map[string]string)
 
 	log.Printf("[Sway] Market window rolled over — all state reset")
