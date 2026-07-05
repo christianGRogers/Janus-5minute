@@ -26,9 +26,10 @@ import (
 const swayPredictCeil = 60  // start predicting at 60s remaining
 const swayPredictFloor = 10 // stop predicting at 10s remaining
 
-// Polymarket rejects orders below 5 shares ("Size lower than the minimum: 5").
-// With the minEntryPrice gate at 0.50, 5 shares is also always >= the $1
-// minimum notional for marketable orders.
+// Some Polymarket books (fast-moving ones) reject orders below 5 shares
+// ("Size lower than the minimum: 5"); slower books accept smaller orders.
+// Orders are sized naturally first; this is only the one-shot retry size
+// after a min-size rejection (see TradeSignal.MinSizeFallback).
 const minOrderShares = 5.0
 
 // stopLossOffset is the per-share price drop that triggers an exit.
@@ -109,6 +110,7 @@ type SwayStrategy struct {
 	minEdge           float64 // required model-vs-market divergence (positive-EV margin)
 	maxRemaining      int     // only trade at/under this many seconds remaining
 	spotAgree         bool    // require spot-lead sign to agree with the bet direction
+	minSizeRetryEdge  float64 // min edge to retry a min-size-rejected order at 5 shares
 
 	// Low-balance recovery mode: below recoveryBalance, switch from the
 	// edge-seeking [minEntryPrice, maxEntryPrice] band to buying near-certain
@@ -183,6 +185,9 @@ type SwayStrategy struct {
 //	                      (defaults 0.90 / 0.99)
 //	SWAY_RECOVERY_EXPOSURE – per-market exposure fraction while recovering
 //	                      (default 0.65; must cover 5 shares at 0.9+ prices)
+//	SWAY_RETRY_MIN_EDGE – if an order is rejected by a book's 5-share
+//	                      minimum, retry once at 5 shares when the model-vs-ask
+//	                      edge is at least this (default 0.10; -1 disables)
 //	SWAY_TRADE_LOG      – JSONL file for per-trade model input/output + market
 //	                      data (default "trade_log.jsonl"; "off" disables)
 // envFloat returns the float value of env var `key`, or `def` if unset/invalid.
@@ -284,6 +289,9 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 	// disable.
 	lossCooldown := time.Duration(envInt("SWAY_LOSS_COOLDOWN_SEC", 900)) * time.Second
 
+	// Min edge to justify retrying a min-size-rejected order at 5 shares.
+	minSizeRetryEdge := envFloat("SWAY_RETRY_MIN_EDGE", 0.10)
+
 	// Low-balance recovery mode thresholds (see struct docs).
 	recoveryBal := envFloat("SWAY_RECOVERY_BAL", 10.0)
 	recoveryMinPrice := envFloat("SWAY_RECOVERY_MIN_PRICE", 0.90)
@@ -318,6 +326,7 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 		minEntryPrice:      minEntryPrice,
 		minEdge:            minEdge,
 		spotAgree:          spotAgree,
+		minSizeRetryEdge:   minSizeRetryEdge,
 		lossCooldown:       lossCooldown,
 		recoveryBalance:    recoveryBal,
 		recoveryMinPrice:   recoveryMinPrice,
@@ -662,19 +671,28 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 
 		// Never take more than 75% of the resting top-of-book liquidity.
 		positionShares = math.Min(positionShares, book.BestAskSizeParsed*0.75)
-
-		// Polymarket rejects orders under 5 shares ("Size lower than the
-		// minimum: 5"), so round small orders up to the exchange minimum —
-		// but only if the bumped order still fits the per-market exposure cap
-		// and the liquidity cap; otherwise skip rather than get rejected.
-		if positionShares < minOrderShares {
-			if minOrderShares*book.BestAskParsed > maxExposure-currentExposure ||
-				minOrderShares > book.BestAskSizeParsed*0.75 {
-				continue
-			}
-			positionShares = minOrderShares
+		if positionShares < 0.5 {
+			continue
+		}
+		// Marketable orders need >= $1 notional.
+		if positionShares*book.BestAskParsed < 1.0 {
+			continue
 		}
 		positionUSDC = positionShares * book.BestAskParsed
+
+		// Some (fast-moving) books enforce a 5-share exchange minimum, others
+		// don't — so place the naturally-sized order first. Only if it gets
+		// rejected for the minimum may the caller retry once at 5 shares, and
+		// only when the setup is attractive enough (edge >= minSizeRetryEdge)
+		// to justify staking ~2-3x the intended size, and the bumped order
+		// still fits the exposure cap and top-of-book liquidity.
+		minSizeFallback := 0.0
+		if positionShares < minOrderShares &&
+			modelProb-book.BestAskParsed >= ss.minSizeRetryEdge &&
+			minOrderShares*book.BestAskParsed <= maxExposure-currentExposure &&
+			minOrderShares <= book.BestAskSizeParsed*0.75 {
+			minSizeFallback = minOrderShares
+		}
 
 		mode := "edge"
 		if recovery {
@@ -700,7 +718,7 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 			"edge":         modelProb - book.BestAskParsed,
 			"gate":         map[string]interface{}{"min_conf": ss.minConfidence, "min_edge": minEdge, "min_price": minEntry, "max_price": maxEntry, "max_remaining": ss.maxRemaining, "spot_agree": ss.spotAgree, "recovery": recovery, "exposure_frac": capFrac},
 			"book":         map[string]interface{}{"best_bid": book.BestBidParsed, "best_ask": book.BestAskParsed, "best_bid_size": book.BestBidSizeParsed, "best_ask_size": book.BestAskSizeParsed, "liquidity": book.LiquidityParsed},
-			"sizing":       map[string]interface{}{"balance": balance, "base_usdc": baseUSDC, "conf_scale": confScale, "position_usdc": positionUSDC, "shares": positionShares, "entry_price": book.BestAskParsed, "current_exposure": currentExposure, "max_exposure": maxExposure},
+			"sizing":       map[string]interface{}{"balance": balance, "base_usdc": baseUSDC, "conf_scale": confScale, "position_usdc": positionUSDC, "shares": positionShares, "entry_price": book.BestAskParsed, "current_exposure": currentExposure, "max_exposure": maxExposure, "min_size_fallback": minSizeFallback},
 		}
 		if pred.ModelInputJSON != "" {
 			logFields["model_input"] = json.RawMessage(pred.ModelInputJSON)
@@ -718,6 +736,7 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 			Size:               positionShares,
 			AvailableLiquidity: book.BestAskSizeParsed,
 			Outcome:            outcome,
+			MinSizeFallback:    minSizeFallback,
 		}
 	}
 	return &TradeSignal{ShouldTrade: false}

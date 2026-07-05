@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -262,17 +263,33 @@ func main() {
 				signal := strategy.EvaluateV2(books)
 				if signal.ShouldTrade {
 					// Place order with metadata for slippage calculation and outcome type
-					orderID, err := tradingEngine.PlaceOrderWithOutcome(signal.MarketID, signal.Side, signal.Price, signal.Size, signal.AvailableLiquidity, signal.Outcome)
+					size := signal.Size
+					orderID, err := tradingEngine.PlaceOrderWithOutcome(signal.MarketID, signal.Side, signal.Price, size, signal.AvailableLiquidity, signal.Outcome)
+
+					// Some books enforce a 5-share minimum. If that's why the
+					// naturally-sized order bounced and the strategy pre-approved
+					// a bump (attractive setup, fits exposure + liquidity),
+					// retry once at the fallback size.
+					if err != nil && signal.MinSizeFallback > size &&
+						strings.Contains(err.Error(), "lower than the minimum") {
+						log.Printf("↺ Order rejected by book minimum (%.1f shares) — retrying at %.0f shares", size, signal.MinSizeFallback)
+						if marketLogger != nil {
+							marketLogger.LogOrderFailure(signal.MarketID, signal.Side, signal.Outcome, signal.Price, size, err)
+						}
+						size = signal.MinSizeFallback
+						orderID, err = tradingEngine.PlaceOrderWithOutcome(signal.MarketID, signal.Side, signal.Price, size, signal.AvailableLiquidity, signal.Outcome)
+					}
+
 					if err != nil {
 						log.Printf("❌ Strategy order failed: %v", err)
 						if marketLogger != nil {
-							if logErr := marketLogger.LogOrderFailure(signal.MarketID, signal.Side, signal.Outcome, signal.Price, signal.Size, err); logErr != nil {
+							if logErr := marketLogger.LogOrderFailure(signal.MarketID, signal.Side, signal.Outcome, signal.Price, size, err); logErr != nil {
 								log.Printf("⚠️  Failed to log order failure: %v", logErr)
 							}
 						}
 					} else {
-						log.Printf("✅ %s Strategy placed %s order: %s @ %.2f x %.0f shares (%s)", strategy.Name(), signal.Side, orderID, signal.Price, signal.Size, signal.Outcome)
-						strategy.OnOrderPlaced(signal.MarketID, signal.Side, signal.Price, signal.Size)
+						log.Printf("✅ %s Strategy placed %s order: %s @ %.2f x %.0f shares (%s)", strategy.Name(), signal.Side, orderID, signal.Price, size, signal.Outcome)
+						strategy.OnOrderPlaced(signal.MarketID, signal.Side, signal.Price, size)
 					}
 				}
 			}

@@ -16,6 +16,13 @@ type TradeSignal struct {
 	Size             float64 // Position size
 	AvailableLiquidity float64 // Available liquidity for slippage calculation
 	Outcome          string  // Position type (UP or DOWN)
+
+	// MinSizeFallback: some books enforce a 5-share exchange minimum. If the
+	// order is rejected for that reason and this is > Size, the caller may
+	// retry once at this size — the strategy has already verified it fits the
+	// exposure cap and liquidity, and that the setup is attractive enough to
+	// justify the larger stake. Zero means: on a min-size rejection, skip.
+	MinSizeFallback float64
 }
 
 // Strategy defines the interface for trading strategies
