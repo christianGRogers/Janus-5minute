@@ -737,6 +737,25 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 			}
 		}
 
+		// Placement-time freshness: the prediction's spot lead can be up to
+		// 35s old and the order takes ~2s to land, so re-check the *live*
+		// spot lead just before emitting the signal. A flip in that gap means
+		// the book is collapsing and our limit would eat the crashed ask —
+		// 7 of 8 losses on 2026-07-07 filled 4-47 cents under the decision
+		// price exactly this way.
+		if ss.spotAgree && ss.spotMon != nil {
+			if start, ok := swayParseMarketStart(marketID); ok {
+				if lead, open, fresh := ss.spotMon.leadFor(start); fresh && open > 0 {
+					liveBps := lead / open * 1e4
+					if (outcome == "UP" && liveBps <= 0) || (outcome == "DOWN" && liveBps >= 0) {
+						log.Printf("[Sway] Placement veto | market=%s | %s entry but live spot is %+.2f bps (flipped since prediction)",
+							marketID, outcome, liveBps)
+						continue
+					}
+				}
+			}
+		}
+
 		// Don't add to a position that's already on the opposite outcome.
 		if existing := ss.positionOutcome[marketID]; existing != "" && existing != outcome {
 			continue
@@ -841,6 +860,13 @@ func (ss *SwayStrategy) checkEntry(markets map[string]*polymarket.MarketBook, no
 // runPrediction copies the current price history, calls the Python model, and
 // stores the result. Runs in a goroutine — never blocks EvaluateV2.
 func (ss *SwayStrategy) runPrediction(marketID string, marketStart int64, elapsed int, remaining int) {
+	// Warm the live spot watcher as soon as a market enters the prediction
+	// window, so the placement-time freshness check in checkEntry has data
+	// by the time an entry fires.
+	if ss.spotMon != nil {
+		ss.spotMon.watch(marketStart)
+	}
+
 	ss.historyMu.Lock()
 	src := ss.priceHistory[marketID]
 	history := make([]priceTick, len(src))

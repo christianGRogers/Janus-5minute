@@ -164,6 +164,35 @@ def place_order(token_id, price, size, side, tick_size="0.01", neg_risk=False):
         except Exception as e:
             print(f"DEBUG: Could not fetch market details: {e}, using defaults", file=sys.stderr)
         
+        # Placement-time book freshness check (BUYs only): between the bot's
+        # decision and this point sits ~1-2s of auth/signing latency. If the
+        # best ask has collapsed more than MAX_ASK_DROP below the decision
+        # price, the market has repriced against the position and our limit
+        # would fill deep into the crash (2026-07-07: 7 of 8 losses filled
+        # 4-47 cents under the decision ask). Abort instead. Fail-open on any
+        # error so a book-fetch hiccup never blocks trading.
+        if side.upper() == "BUY":
+            try:
+                max_drop = float(os.environ.get("MAX_ASK_DROP", "0.03"))
+                ob = client.get_order_book(token_id)
+                asks = getattr(ob, "asks", None) or []
+                ask_prices = []
+                for a in asks:
+                    try:
+                        ask_prices.append(float(getattr(a, "price", None) or a["price"]))
+                    except Exception:
+                        pass
+                if ask_prices:
+                    best_ask = min(ask_prices)
+                    if best_ask < price - max_drop:
+                        msg = (f"stale book: best ask {best_ask:.2f} collapsed below "
+                               f"decision price {price:.2f} (tolerance {max_drop:.2f}) - aborting")
+                        print(f"ERROR: {msg}", file=sys.stderr)
+                        return {"success": False, "error": msg, "errorMsg": msg}
+                    print(f"DEBUG: book freshness ok (best ask {best_ask:.2f} vs decision {price:.2f})", file=sys.stderr)
+            except Exception as e:
+                print(f"DEBUG: book freshness check skipped: {e}", file=sys.stderr)
+
         print(f"DEBUG: Calling create_and_post_order with order_type=GTC, post_only=False", file=sys.stderr)
 
         # Create and post order with order_type parameter (v2 API)
