@@ -199,7 +199,7 @@ type SwayStrategy struct {
 //	SWAY_RECOVERY_BAL   – below this balance, trade the price-based recovery
 //	                      band instead of the edge band (default 10; 0 disables)
 //	SWAY_RECOVERY_MIN_PRICE / SWAY_RECOVERY_MAX_PRICE – recovery entry band
-//	                      (defaults 0.90 / 0.99)
+//	                      (defaults 0.90 / 0.95)
 //	SWAY_RECOVERY_EXPOSURE – per-market exposure fraction while recovering
 //	                      (default 0.65; must cover 5 shares at 0.9+ prices)
 //	SWAY_RETRY_MIN_EDGE – if an order is rejected by a book's 5-share
@@ -324,7 +324,10 @@ func NewSwayStrategy(engine trading.TradingEngine) *SwayStrategy {
 	// Low-balance recovery mode thresholds (see struct docs).
 	recoveryBal := envFloat("SWAY_RECOVERY_BAL", 10.0)
 	recoveryMinPrice := envFloat("SWAY_RECOVERY_MIN_PRICE", 0.90)
-	recoveryMaxPrice := envFloat("SWAY_RECOVERY_MAX_PRICE", 0.99)
+	// Ceiling 0.95, not 0.99: a win at 0.99 pays ~1 cent on a ~$1 stake while
+	// a loss costs all of it — one loss erases 50+ wins. At 0.95 the worst
+	// accepted risk/reward is ~5 cents per $1, still thin but 5x better.
+	recoveryMaxPrice := envFloat("SWAY_RECOVERY_MAX_PRICE", 0.95)
 	recoveryExposure := envFloat("SWAY_RECOVERY_EXPOSURE", 0.65)
 
 	tradeLogPath := os.Getenv("SWAY_TRADE_LOG")
