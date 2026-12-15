@@ -4,7 +4,9 @@ Place an order on Polymarket using the py-clob-client SDK.
 This script handles proper EIP-712 signing and order placement.
 """
 
+import inspect
 import os
+import string
 import sys
 import json
 import argparse
@@ -25,6 +27,59 @@ except ImportError as e:
 
 # Load environment variables
 load_dotenv()
+
+_HEX_DIGITS = frozenset(string.hexdigits)
+_BYTES32_ZERO = f"0x{'0' * 64}"
+
+
+def _normalize_builder_code(raw: str) -> str | None:
+    """Validate and normalize an optional 64-hex bytes32 Polymarket builder code."""
+    value = raw.strip()
+    if not value:
+        return None
+    hex_part = value[2:] if value.lower().startswith("0x") else value
+    if len(hex_part) != 64 or not all(ch in _HEX_DIGITS for ch in hex_part):
+        print(
+            "WARNING: Ignoring invalid POLYMARKET_BUILDER_CODE: expected 64 hex chars (optional 0x prefix)",
+            file=sys.stderr,
+        )
+        return None
+    normalized = f"0x{hex_part.lower()}"
+    if normalized == _BYTES32_ZERO:
+        print("WARNING: Ignoring all-zero POLYMARKET_BUILDER_CODE", file=sys.stderr)
+        return None
+    return normalized
+
+
+def _optional_builder_kwargs(client_cls) -> dict:
+    """Return optional BuilderConfig kwargs for L2 ClobClient when POLYMARKET_BUILDER_CODE is set."""
+    normalized = _normalize_builder_code(os.getenv("POLYMARKET_BUILDER_CODE", ""))
+    if not normalized:
+        return {}
+    try:
+        sig = inspect.signature(client_cls)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        accepts_builder = (
+            "builder_config" in sig.parameters
+            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+        if not accepts_builder:
+            print(
+                "WARNING: ClobClient does not accept builder_config; ignoring POLYMARKET_BUILDER_CODE",
+                file=sys.stderr,
+            )
+            return {}
+    try:
+        from py_clob_client_v2.clob_types import BuilderConfig
+    except ImportError:
+        print(
+            "WARNING: BuilderConfig unavailable in py_clob_client_v2; ignoring POLYMARKET_BUILDER_CODE",
+            file=sys.stderr,
+        )
+        return {}
+    return {"builder_config": BuilderConfig(builder_code=normalized)}
 
 
 def place_order(token_id, price, size, side, tick_size="0.01", neg_risk=False):
@@ -107,13 +162,15 @@ def place_order(token_id, price, size, side, tick_size="0.01", neg_risk=False):
         
         # Initialize authenticated client with derived credentials
         # CRITICAL: Must use the SAME signature_type=3 as the temp_client
+        builder_kwargs = _optional_builder_kwargs(ClobClient)
         client = ClobClient(
             host=host,
             key=private_key,
             chain_id=chain_id,
             signature_type=3,  # POLY_1271 (EIP-1271) - MUST match temp_client
             funder=address,
-            creds=api_creds
+            creds=api_creds,
+            **builder_kwargs,
         )
         
         print(f"DEBUG: Client initialized, creating order: token_id={token_id}, price={price}, size={size}, side={side}", file=sys.stderr)
